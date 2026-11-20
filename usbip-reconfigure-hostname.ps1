@@ -1,6 +1,27 @@
 # usbip-reconfigure-hostname.ps1
-# Switch all USB/IP devices to use the hostname xaver-ThinkCentre-M720t
+# Switch all USB/IP devices to a chosen server (home relay or office server).
 # Must be run elevated.
+#
+# Usage:
+#   powershell -NoProfile -ExecutionPolicy Bypass -File .\usbip-reconfigure-hostname.ps1 -Site home
+#   powershell -NoProfile -ExecutionPolicy Bypass -File .\usbip-reconfigure-hostname.ps1 -Site office
+#
+# Does NOT hardcode bus-IDs (they are not stable): it updates the $Server used
+# by the keepalive script usbip-bind-all.ps1, then lets the service re-discover
+# and re-attach everything through the selected server.
+
+param(
+    [ValidateSet('home', 'office')]
+    [string]$Site = 'home',
+    [string]$BindScript = 'C:\binary\usbip\usbip-bind-all.ps1'
+)
+
+# Selectable servers
+$servers = @{
+    home   = '192.168.1.51'             # Ubuntu Tailscale relay
+    office = 'xaver-ThinkCentre-M720t'  # office server (original value; mDNS -> 192.168.10.82)
+}
+$NewServer = $servers[$Site]
 
 $ErrorActionPreference = 'Continue'
 $log = 'C:\binary\usbip\usbip-reconfigure.log'
@@ -9,8 +30,9 @@ Start-Transcript -Path $log -Force
 $usbip = 'C:\Program Files\usbip\usbip.exe'
 $nssm  = 'C:\ProgramData\chocolatey\bin\nssm.exe'
 $svc   = 'usbip-bindall'
-$server = 'xaver-ThinkCentre-M720t'
-$busids = @('1-4', '1-9', '1-10.1')
+
+Write-Output "== Site: '$Site' -> server: '$NewServer' =="
+Write-Output "== Bind script: $BindScript =="
 
 Write-Output "== Stop service =="
 & $nssm stop $svc 2>&1 | Write-Output
@@ -21,18 +43,20 @@ Write-Output "== Detach all =="
 & $usbip detach --all 2>&1 | Write-Output
 Start-Sleep -Seconds 1
 
-Write-Output "== Attach all via hostname $server =="
-foreach ($b in $busids) {
-    Write-Output ("attaching {0} ..." -f $b)
-    & $usbip attach -r $server -b $b 2>&1 | Write-Output
-}
-
-Write-Output "== Stash (persist) =="
+Write-Output "== Clear stash (drop old server entries) =="
 & $usbip port --stash 2>&1 | Write-Output
 
-Write-Output "== Start service =="
+Write-Output "== Update server in usbip-bind-all.ps1 to '$NewServer' =="
+$raw = Get-Content -LiteralPath $BindScript -Raw
+$pattern = '(?m)^\$Server\s*=\s*''[^'']*'''
+$replacement = "`$Server   = '" + $NewServer + "'"
+$raw = [regex]::Replace($raw, $pattern, $replacement)
+Set-Content -LiteralPath $BindScript -Value $raw -NoNewline -Encoding ASCII
+Select-String -LiteralPath $BindScript -Pattern '\$Server\s*=' | ForEach-Object { Write-Output ("  now: " + $_.Line.Trim()) }
+
+Write-Output "== Start service (auto-discovers + attaches via new server) =="
 & $nssm start $svc 2>&1 | Write-Output
-Start-Sleep -Seconds 3
+Start-Sleep -Seconds 5
 
 Write-Output "== Final imported devices =="
 & $usbip port 2>&1 | Write-Output
