@@ -5,6 +5,62 @@ USB/IP server. This repo contains the scripts that **auto-discover and attach**
 the devices, keep them attached automatically (on boot and after network
 drops), and install everything as a Windows service.
 
+## Home vs office: the Tailscale relay
+
+The USB/IP **server** lives at the office (`xaver-ThinkCentre-M720t`,
+`192.168.10.82`). The client moves between two networks, so it can reach the
+server in two ways:
+
+| Site | Client reaches the server via | Server address the client uses |
+|------|-------------------------------|--------------------------------|
+| `office` | Direct, on the office LAN (mDNS) | `xaver-ThinkCentre-M720t` (→ `192.168.10.82`) |
+| `home` | A TCP relay on an Ubuntu PC (`192.168.1.51`) that forwards to the office server over **Tailscale** | `192.168.1.51` |
+
+```
+Windows client ──TCP:3240──▶ Ubuntu relay ──Tailscale──▶ office server:3240
+  192.168.1.158                192.168.1.51                  (100.x)
+```
+
+### Why a relay instead of running Tailscale on the client
+
+The natural setup would be to run Tailscale on this Windows PC and reach the
+server's tailnet directly. That is **blocked here**: the corporate Zscaler proxy
+returns HTTP 403 for every `*.tailscale.com` endpoint (control plane, login,
+DERP), so the client cannot authenticate and DERP packets never flow. The
+Ubuntu PC (`192.168.1.51`) already runs Tailscale and can reach the server on
+the tailnet, so it acts as a **TCP relay**.
+
+### Why a TCP relay (socat) and not a SOCKS proxy or TUN tunnel
+
+USB/IP on Windows (the `usbip2_ude` kernel driver) needs a **direct TCP
+connection** to port 3240; it cannot speak to a SOCKS5/HTTP proxy. A userspace
+TUN (`tun2socks`) would also need a working tailnet *on the client*, which is
+exactly what Zscaler blocks. A plain TCP relay keeps the client doing ordinary
+USB/IP over a flat TCP socket and pushes only the tailnet hop onto the Ubuntu
+PC.
+
+### The relay script
+
+`ubuntu-usbip-relay.sh` (run on the Ubuntu PC, with sudo) installs `socat`,
+writes a `systemd` unit that relays `TCP 3240 → <office-server>:3240`, enables
+it, and opens the port for the home LAN:
+
+```bash
+# on the Ubuntu PC (192.168.1.51)
+sudo bash ubuntu-usbip-relay.sh <office-server-tailnet-addr>
+#   e.g. sudo bash ubuntu-usbip-relay.sh 100.99.88.77
+#   (find the address on that machine with:  tailscale status)
+```
+
+The office server's **Tailscale address** (`100.x` or `*.ts.net` name) is the
+one value that must be supplied — it cannot be derived from the client.
+
+### Switching sites
+
+`usbip-reconfigure-hostname.ps1 -Site home|office` re-points the keepalive
+script at the chosen server, clears the driver stash, and lets the service
+re-discover and re-attach everything. See [Usage](#usage).
+
 ## Architecture
 
 Two complementary layers keep devices attached:
@@ -35,8 +91,10 @@ rather than bus-ID (unstable).
 | | |
 |---|---|
 | Server | `xaver-ThinkCentre-M720t` (Ubuntu Linux, USB/IP server) |
-| Server address | resolves via mDNS to `192.168.10.82`, port `3240` |
-| Client | Windows 10 x64 (this machine) |
+| Server address | office LAN `192.168.10.82` (mDNS `xaver-ThinkCentre-M720t`), port `3240` |
+| Server tailnet address | `100.x` / `*.ts.net` — find with `tailscale status` on the relay; used only by the relay |
+| Relay | Ubuntu PC `192.168.1.51` (runs Tailscale) — forwards TCP 3240 to the server over the tailnet; used when at **home** |
+| Client | Windows 10 x64 (this machine, `192.168.1.158`) |
 | Client software | [usbip-win2](https://github.com/vadimgrn/usbip-win2) v0.9.7.3, `C:\Program Files\usbip\usbip.exe` |
 | Keepalive service | `usbip-bindall` (NSSM, Automatic start) |
 
@@ -86,9 +144,10 @@ is in [AUTO-DISCOVERY.md](AUTO-DISCOVERY.md).
 
 | File | Purpose |
 |------|---------|
-| `usbip-bind-all.ps1` | Keepalive script run by the service. Auto-discovers and reconciles devices; excludes by VID:PID; syncs the stash. |
+| `usbip-bind-all.ps1` | Keepalive script run by the service. Auto-discovers and reconciles devices; excludes by VID:PID; syncs the stash. Its `$Server` is rewritten by the reconfigure script. |
 | `usbip-install-service.ps1` | Installs and starts the `usbip-bindall` NSSM service. Run elevated. |
-| `usbip-reconfigure-hostname.ps1` | One-off helper to re-attach all devices via a hostname instead of an IP. Run elevated. |
+| `usbip-reconfigure-hostname.ps1` | Re-points all devices at a chosen site: `-Site home` (relay `192.168.1.51`) or `-Site office` (direct `xaver-ThinkCentre-M720t`). Run elevated. |
+| `ubuntu-usbip-relay.sh` | Ubuntu relay setup: `socat` + `systemd` unit forwarding TCP 3240 to the office server over Tailscale. Run on `192.168.1.51` with sudo. |
 | `get-usbip-comport.ps1` | Lists each USB/IP device with its bus-ID, name, VID:PID and **COM port**. No detaching required. |
 
 ## Prerequisites
@@ -160,6 +219,26 @@ Service logs:
 - `C:\binary\usbip\usbip-bind-all.out.log`
 - `C:\binary\usbip\usbip-bind-all.err.log`
 
+### Switching between home and office
+
+`usbip-reconfigure-hostname.ps1` re-points every device at one of two servers
+(the addresses are in the `$servers` hashtable at the top of the script):
+
+```powershell
+# at home — attach via the Ubuntu relay (192.168.1.51)
+powershell -NoProfile -ExecutionPolicy Bypass -File .\usbip-reconfigure-hostname.ps1 -Site home
+
+# at the office — attach directly to the server
+powershell -NoProfile -ExecutionPolicy Bypass -File .\usbip-reconfigure-hostname.ps1 -Site office
+```
+
+The script stops the service, detaches everything, clears the stash, rewrites
+`$Server` in `usbip-bind-all.ps1`, and restarts the service (which then
+re-discovers and re-attaches). The live copy it updates is
+`C:\binary\usbip\usbip-bind-all.ps1` — pass `-BindScript <path>` to point it at
+another copy. It prints `Site: 'home' -> server: '192.168.1.51'` up front so
+you can confirm the target before anything is detached.
+
 ## Listing COM ports
 
 `get-usbip-comport.ps1` prints a table of every USB/IP device with its
@@ -187,8 +266,13 @@ Persistent devices are stored here (kept in sync by the service):
 
 ```
 HKLM\SYSTEM\CurrentControlSet\Services\usbip2_ude\Parameters
-  PersistentDevices = xaver-ThinkCentre-M720t,3240,<bus-id> ...
+  PersistentDevices = <server>,3240,<bus-id> ...
 ```
+
+The `<server>` part is whatever the keepalive script is currently pointed at —
+`xaver-ThinkCentre-M720t` when at the office, or `192.168.1.51` when at home.
+Running `usbip-reconfigure-hostname.ps1 -Site …` rewrites it, and the service
+keeps it in sync after that.
 
 Reattach tuning values (same key):
 
@@ -209,12 +293,20 @@ Reattach tuning values (same key):
 | Card reader shows `Error` in Device Manager | The RTS5129 driver does not virtualize cleanly over USB/IP. It is excluded by default (`0bda:0129`). |
 | `Unexpected status SERVICE_START_PENDING` from `nssm start` | Harmless NSSM quirk; the service is running. Check `nssm status`. |
 | Webcam won't enumerate or stutters | Webcams use **isochronous** transfers, which USB/IP handles less well than the bulk/interrupt traffic serial/CAN devices use. usbip-win2 does support isochronous, but expect possible frame drops depending on the LAN link. |
+| `home` fails but `office` works | The relay is down. On `192.168.1.51` check `sudo ss -tlnp | grep 3240` and `systemctl status usbip-relay`; confirm the office server's tailnet address is reachable from the relay (`ping <100.x>`), then re-run `ubuntu-usbip-relay.sh`. |
 
 ## Notes
 
 - The hostname `xaver-ThinkCentre-M720t` resolves via mDNS, so the machine must
   be reachable on the same LAN. If the server uses DHCP and its IP changes, the
   hostname keeps working.
+- Tailscale **cannot run on this Windows client**: Zscaler returns HTTP 403 for
+  all `*.tailscale.com` traffic, so it can never authenticate. That is why the
+  relay-on-Ubuntu topology exists — the tailnet hop lives entirely on
+  `192.168.1.51`.
+- The `home` site only works while the relay is up on `192.168.1.51` and its
+  `usbip-relay.service` is listening on 3240. Verify with
+  `Test-NetConnection 192.168.1.51 -Port 3240` before switching to `home`.
 - Scripts contain this machine's hardcoded paths (`C:\Program Files\usbip`,
   `C:\binary\usbip`) and hostname; adjust before reusing elsewhere.
 - Devices that are already attached are never re-attached (idempotent), so the

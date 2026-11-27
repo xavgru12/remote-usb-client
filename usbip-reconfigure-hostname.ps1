@@ -3,6 +3,7 @@
 # Must be run elevated.
 #
 # Usage:
+#   powershell -NoProfile -ExecutionPolicy Bypass -File .\usbip-reconfigure-hostname.ps1            # prompts for home/office
 #   powershell -NoProfile -ExecutionPolicy Bypass -File .\usbip-reconfigure-hostname.ps1 -Site home
 #   powershell -NoProfile -ExecutionPolicy Bypass -File .\usbip-reconfigure-hostname.ps1 -Site office
 #
@@ -12,9 +13,23 @@
 
 param(
     [ValidateSet('home', 'office')]
-    [string]$Site = 'home',
+    [string]$Site,
     [string]$BindScript = 'C:\binary\usbip\usbip-bind-all.ps1'
 )
+
+# If no site was passed on the command line, ask the user.
+if (-not $Site) {
+    $answer = Read-Host "Which server do you want to use? [home/office] (home = Ubuntu Tailscale relay, office = office server) [home]"
+    if ([string]::IsNullOrWhiteSpace($answer)) { $Site = 'home' }
+    else { $Site = $answer.Trim().ToLowerInvariant() }
+
+    while ($Site -notin @('home', 'office')) {
+        Write-Host "Invalid choice '$Site'. Please enter 'home' or 'office'."
+        $answer = Read-Host "Which server do you want to use? [home/office] [home]"
+        if ([string]::IsNullOrWhiteSpace($answer)) { $Site = 'home' }
+        else { $Site = $answer.Trim().ToLowerInvariant() }
+    }
+}
 
 # Selectable servers
 $servers = @{
