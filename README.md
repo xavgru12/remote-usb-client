@@ -294,6 +294,7 @@ Reattach tuning values (same key):
 | `Unexpected status SERVICE_START_PENDING` from `nssm start` | Harmless NSSM quirk; the service is running. Check `nssm status`. |
 | Webcam won't enumerate or stutters | Webcams use **isochronous** transfers, which USB/IP handles less well than the bulk/interrupt traffic serial/CAN devices use. usbip-win2 does support isochronous, but expect possible frame drops depending on the LAN link. |
 | `home` fails but `office` works | The relay is down. On `192.168.1.51` check `sudo ss -tlnp | grep 3240` and `systemctl status usbip-relay`; confirm the office server's tailnet address is reachable from the relay (`ping <100.x>`), then re-run `ubuntu-usbip-relay.sh`. |
+| `ssh` from the Ubuntu PC fails with `Connection reset` or `Broken pipe` | The domain controller is unreachable: connect the VPN. Windows OpenSSH can't log in the domain account without it. Details in [WINDOWS-SSH.md](WINDOWS-SSH.md). |
 
 ## Notes
 
@@ -311,3 +312,6 @@ Reattach tuning values (same key):
   `C:\binary\usbip`) and hostname; adjust before reusing elsewhere.
 - Devices that are already attached are never re-attached (idempotent), so the
   service does not flap an existing device.
+- SSH from the Ubuntu PC to this machine (`ssh win`, the `~/windows/code`
+  mount) only works while the domain controller is reachable, i.e. at home
+  with the VPN connected. See [WINDOWS-SSH.md](WINDOWS-SSH.md).
